@@ -5,10 +5,15 @@
 a paused old gzip download keeps serving version A while version B is
 published, failed publishes leave no candidate behind, and the process peak
 RSS stays bounded.
+``python3 demo.py --delivery-window`` -- the outbound quota window: operator
+reservations and plain GETs share one explicit per-round byte budget over a
+real loopback HTTP connection, with batch rejection, cancellation and a
+genuine mid-transfer write failure.
 """
 
 import gzip
 import hashlib
+import http.client
 import os
 import random
 import resource
@@ -20,7 +25,10 @@ import zlib
 from http.client import HTTPConnection
 from threading import Thread
 
-from http_encoding import EncodingOrigin
+from http_encoding import (
+    EncodingOrigin, PLAIN_KEY, QuotaInfeasibleError, ReservationRequest,
+    REASON_CANCELLED, REASON_COMPLETED, REASON_EXPIRED,
+    REASON_TRANSPORT_FAILED, TICKET_HEADER)
 
 WATCHDOG_SECONDS = 10.0
 CHUNK = 64 * 1024
@@ -290,9 +298,434 @@ def _simple_get(server, path):
         conn.close()
 
 
+# --------------------------------------------------------------------------
+# Delivery window demo
+# --------------------------------------------------------------------------
+
+class _ByteStream:
+    def __init__(self, data):
+        self._data = data
+        self._pos = 0
+
+    def read(self, size=-1):
+        end = len(self._data) if size is None or size < 0 \
+            else self._pos + size
+        block = self._data[self._pos:end]
+        self._pos += len(block)
+        return block
+
+
+def _open_ticket_get(server, path, ticket, accept=None):
+    conn = HTTPConnection(*server.server_address, timeout=WATCHDOG_SECONDS)
+    conn.putrequest("GET", path, skip_accept_encoding=True)
+    conn.putheader(TICKET_HEADER, ticket)
+    if accept is not None:
+        conn.putheader("Accept-Encoding", accept)
+    conn.endheaders()
+    return conn, conn.getresponse()
+
+
+def _open_plain_get(server, path):
+    conn = HTTPConnection(*server.server_address, timeout=WATCHDOG_SECONDS)
+    conn.request("GET", path)
+    return conn, conn.getresponse()
+
+
+def _read_prefix(response, count):
+    """Read exactly ``count`` body bytes; truncation surfaces as short data."""
+    try:
+        return response.read(count)
+    except http.client.IncompleteRead as exc:
+        return exc.partial
+
+
+def _read_to_end(response):
+    """Read until the server closes a truncated response."""
+    try:
+        return response.read()
+    except http.client.IncompleteRead as exc:
+        return exc.partial
+
+
+def _print_round(report):
+    detail = "，".join(
+        "%s 写 %d 字节%s" % (
+            row.key[:8] if row.key != PLAIN_KEY else "普通",
+            row.bytes_written,
+            ("（%s）" % row.reason) if row.reason else "")
+        for row in report.transfers) or "本轮无连接可写"
+    print(f"  第 {report.round} 轮：额度 {report.quota}，实结 {report.used}；{detail}")
+
+
+def _make_window_origin(workdir, quotas):
+    server = EncodingOrigin(
+        ("127.0.0.1", 0),
+        {"/N": ("text/plain", b"XYZ"), "/M": ("text/plain", b"mn"),
+         "/P": ("text/plain", b"0123456789A")},
+        publication_path=PUBLICATION_PATH, publication_dir=workdir,
+        delivery_quotas=quotas)
+    worker = Thread(target=server.serve_forever,
+                    kwargs={"poll_interval": 0.01}, daemon=True)
+    worker.start()
+    return server, worker
+
+
+def _scenario_one_promises_before_plain(workdir):
+    print("\n场景 1：先看接收承诺，再看普通连接（四轮各 4 字节）")
+    server, worker = _make_window_origin(workdir, [4, 4, 4, 4])
+    try:
+        server.publish(_ByteStream(b"abcdef"), expected_size=6)
+        window = server.delivery
+        f_ticket, = window.reserve_batch(
+            [ReservationRequest(PUBLICATION_PATH, "identity", 2, 4)])
+        print(f"  预留发布制品 F(identity 'abcdef'，窗口 2~4) -> 票据 {f_ticket[:8]}…")
+
+        try:
+            window.reserve_batch([
+                ReservationRequest("/N", "identity", 2, 2),
+                ReservationRequest("/M", "identity", 2, 2)])
+        except QuotaInfeasibleError as exc:
+            print(f"  同批再预留 N(3B)+M(2B) 且都只能在第 2 轮：整批拒绝"
+                  f"（QuotaInfeasibleError: {exc}）")
+        n_ticket, = window.reserve_batch(
+            [ReservationRequest("/N", "identity", 2, 2)])
+        print(f"  只预留 N('XYZ'，第 2 轮) -> 票据 {n_ticket[:8]}… 接受")
+
+        f_conn, f_resp = _open_ticket_get(
+            server, PUBLICATION_PATH, f_ticket)
+        n_conn, n_resp = _open_ticket_get(server, "/N", n_ticket)
+        plain_conn, plain_resp = _open_plain_get(server, "/P")
+        promised_length = int(plain_resp.headers["Content-Length"])
+        window.synchronize()
+        plain_seen = b""
+        try:
+            assert f_resp.status == n_resp.status == plain_resp.status == 200
+            r1 = window.advance_round()
+            _print_round(r1)
+            plain_seen += _read_prefix(plain_resp, 4)
+            assert plain_seen == b"0123"
+
+            r2 = window.advance_round()
+            _print_round(r2)
+            assert _read_to_end(n_resp) == b"XYZ"
+            plain_seen += _read_prefix(plain_resp, 1)
+            assert plain_seen == b"01234"
+
+            r3 = window.advance_round()
+            _print_round(r3)
+            f_seen = _read_prefix(f_resp, 2)
+            assert f_seen == b"ab"
+            plain_seen += _read_prefix(plain_resp, 2)
+            assert plain_seen == b"0123456"
+
+            r4 = window.advance_round()
+            _print_round(r4)
+            f_seen += _read_to_end(f_resp)
+            assert f_seen == b"abcdef"
+            tail = _read_to_end(plain_resp)
+            print(f"  普通连接实际累计 {len(plain_seen) + len(tail)}/"
+                  f"{promised_length} 字节，尾部连接结束，收到的前缀 = "
+                  f"{(plain_seen + tail)!r}")
+            assert plain_seen + tail == b"0123456"
+            assert window.ticket_status(f_ticket).reason == REASON_COMPLETED
+            print("  健康路径断言通过：N 完整、F 完整、普通连接恰好 7 字节前缀。")
+        finally:
+            f_conn.close()
+            n_conn.close()
+            plain_conn.close()
+
+        # Repeat with N cancelled before round 2, on a fresh window.
+        print("\n  重复场景：第 2 轮前取消 N，其他连接不变")
+        server.shutdown()
+        worker.join(WATCHDOG_SECONDS)
+        server.server_close()
+        for name in os.listdir(workdir):
+            os.unlink(os.path.join(workdir, name))
+        server, worker = _make_window_origin(workdir, [4, 4, 4, 4])
+        server.publish(_ByteStream(b"abcdef"), expected_size=6)
+        window = server.delivery
+        f_ticket2, = window.reserve_batch(
+            [ReservationRequest(PUBLICATION_PATH, "identity", 2, 4)])
+        n2, = window.reserve_batch(
+            [ReservationRequest("/N", "identity", 2, 2)])
+        f_conn, f_resp = _open_ticket_get(
+            server, PUBLICATION_PATH, f_ticket2)
+        n_conn, n_resp = _open_ticket_get(server, "/N", n2)
+        plain_conn, plain_resp = _open_plain_get(server, "/P")
+        window.synchronize()
+        plain_seen = b""
+        try:
+            r1 = window.advance_round()
+            plain_seen += _read_prefix(plain_resp, 4)
+            cancel = window.cancel_ticket(n2)
+            print(f"  取消 N：changed={cancel.changed}，原因={cancel.reason}，"
+                  f"已写字节不返还（sent={cancel.sent}）")
+            assert cancel.changed and cancel.reason == REASON_CANCELLED
+            again = window.cancel_ticket(n2)
+            print(f"  重复取消：changed={again.changed}（不改变额度与状态）")
+            assert not again.changed
+
+            r2 = window.advance_round()
+            _print_round(r2)
+            plain_seen += _read_prefix(plain_resp, 4)
+            assert plain_seen == b"01234567", plain_seen
+            r3 = window.advance_round()
+            _print_round(r3)
+            f_seen = _read_prefix(f_resp, 2)
+            plain_seen += _read_prefix(plain_resp, 2)
+            r4 = window.advance_round()
+            _print_round(r4)
+            f_seen += _read_to_end(f_resp)
+            plain_tail = _read_to_end(plain_resp)
+            assert f_seen == b"abcdef"
+            print(f"  取消后普通连接增长到 {len(plain_seen) + len(plain_tail)} "
+                  f"字节（{plain_seen + plain_tail!r}），F 仍完整交完。")
+            assert plain_seen + plain_tail == b"0123456789"
+        finally:
+            f_conn.close()
+            n_conn.close()
+            plain_conn.close()
+    finally:
+        server.shutdown()
+        worker.join(WATCHDOG_SECONDS)
+        server.server_close()
+
+
+def _scenario_two_short_write_failure(workdir):
+    print("\n场景 2：已送 1 字节不能退回，剩余额度当轮归还")
+    server, worker = _make_window_origin(workdir, [4, 4, 4, 4])
+    try:
+        server.publish(_ByteStream(b"abcdef"), expected_size=6)
+        window = server.delivery
+        f_ticket, = window.reserve_batch(
+            [ReservationRequest(PUBLICATION_PATH, "identity", 2, 4)])
+        n_ticket, = window.reserve_batch(
+            [ReservationRequest("/N", "identity", 2, 2)])
+
+        f_conn, f_resp = _open_ticket_get(
+            server, PUBLICATION_PATH, f_ticket)
+        n_conn, n_resp = _open_ticket_get(server, "/N", n_ticket)
+        plain_conn, plain_resp = _open_plain_get(server, "/P")
+        window.synchronize()
+        plain_seen = b""
+        f_seen = b""
+        try:
+            _print_round(window.advance_round())  # round 1: plain 4
+            plain_seen += _read_prefix(plain_resp, 4)
+            _print_round(window.advance_round())  # round 2: N=3, plain=1
+            assert _read_to_end(n_resp) == b"XYZ"
+            plain_seen += _read_prefix(plain_resp, 1)
+
+            # Real fault boundary: F first ships exactly one byte, then every
+            # later send attempt raises OSError through the real socket.
+            window.inject_send_fault(f_ticket, after_bytes=0, short_write=1)
+            r3 = window.advance_round()
+            _print_round(r3)
+            rows = {row.key: row for row in r3.transfers}
+            assert (rows[f_ticket].bytes_written,
+                    rows[f_ticket].reason) == (1, REASON_TRANSPORT_FAILED)
+            f_seen += _read_to_end(f_resp)  # genuine truncated HTTP body
+            assert f_seen == b"a", f_seen
+            plain_seen += _read_prefix(plain_resp, 3)
+            assert plain_seen == b"01234567", plain_seen
+            print(f"  第 3 轮：F 真实写出 {f_seen!r} 后连接失败（transport-failed），"
+                  f"释放的额度当轮被普通连接用上，普通连接本轮 +3。")
+
+            r4 = window.advance_round()
+            _print_round(r4)
+            rows = {row.key: row for row in r4.transfers}
+            assert (rows[PLAIN_KEY].bytes_written,
+                    rows[PLAIN_KEY].reason) == (3, REASON_COMPLETED)
+            plain_seen += _read_to_end(plain_resp)
+            assert plain_seen == b"0123456789A"
+            print(f"  第 4 轮：普通连接拿最后 3 字节并正常完成；F 的票据状态 = "
+                  f"{window.ticket_status(f_ticket).reason}，客户端只拿到短正文。")
+            assert window.ticket_status(f_ticket).reason == \
+                REASON_TRANSPORT_FAILED
+        finally:
+            f_conn.close()
+            n_conn.close()
+            plain_conn.close()
+    finally:
+        server.shutdown()
+        worker.join(WATCHDOG_SECONDS)
+        server.server_close()
+
+
+def _scenario_three_gzip_wire_length(workdir):
+    print("\n场景 3：线上长度、独立读取位置与票据失效")
+    compressible = b"delivery-window-shared-quota!\n" * 12
+    server, worker = _make_window_origin(workdir, [1] * 8)
+    try:
+        server.publish(_ByteStream(compressible),
+                       expected_size=len(compressible))
+        # Real HEAD establishes the on-the-wire gzip length.
+        conn = HTTPConnection(*server.server_address, timeout=WATCHDOG_SECONDS)
+        conn.request("HEAD", PUBLICATION_PATH,
+                     headers={"Accept-Encoding": "gzip"})
+        head = conn.getresponse()
+        head.read()
+        conn.close()
+        wire_length = int(head.headers["Content-Length"])
+        print(f"  HEAD 取得 gzip 表示：原文 {len(compressible)} 字节，"
+              f"线上长度 {wire_length} 字节（两者不同）。")
+        assert head.headers["Content-Encoding"] == "gzip"
+        assert wire_length != len(compressible)
+
+        with tempfile.TemporaryDirectory(prefix="dw-small-") as small_dir:
+            too_small = EncodingOrigin(
+                ("127.0.0.1", 0), {}, publication_path=PUBLICATION_PATH,
+                publication_dir=small_dir,
+                delivery_quotas=[wire_length - 1])
+            too_small.publish(_ByteStream(compressible),
+                              expected_size=len(compressible))
+            try:
+                try:
+                    too_small.delivery.reserve_batch(
+                        [ReservationRequest(PUBLICATION_PATH, "gzip", 1, 1)])
+                except QuotaInfeasibleError:
+                    print(f"  总额度 {wire_length - 1}（比线上长度少 1）-> 拒绝。")
+                else:
+                    raise AssertionError("short window must be rejected")
+            finally:
+                too_small.server_close()
+        with tempfile.TemporaryDirectory(prefix="dw-tight-") as tight_dir:
+            exact = EncodingOrigin(
+                ("127.0.0.1", 0), {}, publication_path=PUBLICATION_PATH,
+                publication_dir=tight_dir, delivery_quotas=[wire_length])
+            exact.publish(_ByteStream(compressible),
+                          expected_size=len(compressible))
+            try:
+                exact.delivery.reserve_batch(
+                    [ReservationRequest(PUBLICATION_PATH, "gzip", 1, 1)])
+                print(f"  总额度恰好 {wire_length} -> 接纳。")
+            finally:
+                exact.server_close()
+
+        # Two overlapping gzip tickets; no single round holds the 55-byte
+        # body, while the shared quotas together cover both copies.
+        quotas = [30, 30, 30, 30]
+        server2 = EncodingOrigin(
+            ("127.0.0.1", 0), {}, publication_path=PUBLICATION_PATH,
+            publication_dir=workdir, delivery_quotas=quotas)
+        worker2 = Thread(target=server2.serve_forever,
+                         kwargs={"poll_interval": 0.01}, daemon=True)
+        worker2.start()
+        server2.publish(_ByteStream(compressible),
+                        expected_size=len(compressible))
+        try:
+            tickets = server2.delivery.reserve_batch([
+                ReservationRequest(PUBLICATION_PATH, "gzip", 1, 3),
+                ReservationRequest(PUBLICATION_PATH, "gzip", 2, 4)])
+            assert max(quotas) < wire_length
+            conn_a, resp_a = _open_ticket_get(
+                server2, PUBLICATION_PATH, tickets[0],
+                accept="gzip, identity;q=0")
+            conn_b, resp_b = _open_ticket_get(
+                server2, PUBLICATION_PATH, tickets[1],
+                accept="gzip, identity;q=0")
+            server2.delivery.synchronize()
+            wire_a, wire_b = b"", b""
+            try:
+                for rnd in range(1, 5):
+                    report = server2.delivery.advance_round()
+                    rows = {row.key: row for row in report.transfers}
+                    if rnd <= 3:
+                        row = rows.get(tickets[0])
+                        count = row.bytes_written if row else 0
+                        wire_a += _read_prefix(resp_a, count)
+                    if rnd >= 2:
+                        row = rows.get(tickets[1])
+                        count = row.bytes_written if row else 0
+                        wire_b += _read_prefix(resp_b, count)
+                assert len(wire_a) == len(wire_b) == wire_length
+                assert gzip.decompress(wire_a) == compressible
+                assert gzip.decompress(wire_b) == compressible
+                print(f"  两张重叠 gzip 票据各自独立位置读完 {wire_length} 线上字节，"
+                      f"解码均为原文，截止轮分别为 3、4。")
+
+                # A wrong-coding GET must not consume the valid ticket.
+                probe = HTTPConnection(
+                    *server2.server_address, timeout=WATCHDOG_SECONDS)
+                probe.putrequest("GET", PUBLICATION_PATH,
+                                 skip_accept_encoding=True)
+                probe.putheader(TICKET_HEADER, tickets[0])
+                probe.putheader("Accept-Encoding", "identity")
+                probe.endheaders()
+                bad = probe.getresponse()
+                assert bad.status == 409 and bad.read() == b"conflict\n"
+                probe.close()
+                print("  编码与票据不符的 GET -> 409，合法票据未被抢走。")
+            finally:
+                conn_a.close()
+                conn_b.close()
+
+            # Ticket-less HEAD leaves the remaining commitments untouched.
+            head_conn = HTTPConnection(
+                *server2.server_address, timeout=WATCHDOG_SECONDS)
+            head_conn.request("HEAD", PUBLICATION_PATH,
+                              headers={"Accept-Encoding": "gzip"})
+            head_resp = head_conn.getresponse()
+            assert head_resp.status == 200 and head_resp.read() == b""
+            head_conn.close()
+            active = [c for c in server2.delivery._tickets.values()
+                      if not c.terminated]
+            print(f"  无票据 HEAD -> 200 且不接入；在途承诺数仍为 {len(active)}。")
+            assert not active
+        finally:
+            server2.shutdown()
+            worker2.join(WATCHDOG_SECONDS)
+            server2.server_close()
+
+        # An unconnected ticket expires on its open round; a plain GET in the
+        # same round genuinely consumes the freed quota.
+        expire_origin, expire_worker = _make_window_origin(workdir, [4, 4])
+        try:
+            ticket, = expire_origin.delivery.reserve_batch(
+                [ReservationRequest("/N", "identity", 1, 2)])
+            plain_conn, plain_resp = _open_plain_get(expire_origin, "/P")
+            expire_origin.delivery.synchronize()
+            try:
+                report = expire_origin.delivery.advance_round()
+                rows = {row.key: row for row in report.transfers}
+                assert rows[ticket].reason == REASON_EXPIRED
+                assert rows[PLAIN_KEY].bytes_written == 4
+                seen = _read_prefix(plain_resp, 4)
+                assert seen == b"0123"
+                print(f"  未接入票据到开放轮即失效（{REASON_EXPIRED}），"
+                      f"同轮普通连接真实用掉释放的 4 字节：{seen!r}。")
+            finally:
+                plain_conn.close()
+        finally:
+            expire_origin.shutdown()
+            expire_worker.join(WATCHDOG_SECONDS)
+            expire_origin.server_close()
+        print("\n交付窗口三个场景的全部断言通过。")
+    finally:
+        server.shutdown()
+        worker.join(WATCHDOG_SECONDS)
+        server.server_close()
+
+
+def delivery_window_demo():
+    workdir = tempfile.mkdtemp(prefix="origin-dw-")
+    print(f"工作目录: {workdir}")
+    try:
+        _scenario_one_promises_before_plain(workdir)
+        _scenario_two_short_write_failure(workdir)
+        _scenario_three_gzip_wire_length(workdir)
+    finally:
+        for name in os.listdir(workdir):
+            os.unlink(os.path.join(workdir, name))
+        os.rmdir(workdir)
+
+
 def main():
     if "--publication" in sys.argv[1:]:
         publication_demo()
+        return
+    if "--delivery-window" in sys.argv[1:]:
+        delivery_window_demo()
         return
 
     asset = b"example asset\n" * 40
