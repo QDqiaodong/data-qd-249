@@ -84,6 +84,61 @@ for row in report.transfers:
 - 票据状态出现 `transport-failed`：已写出的前缀已扣账且不会重发；如需补送，先用新的确定表示重新预留一张票据，再通知接收端用新票据接入。
 - 普通下载以 `window-exhausted` 结束时响应正文短于 `Content-Length`，客户端应把它视为未完成的前缀而非完整资源。
 
+## 边修复边提供已校验区段的副本
+
+构造时传入一个 `ReplicaSpec`（关键字 `replica=`，每个实例至多一个）即可在静态资源与发布路径之外再增加一条 identity-only 的副本路径。该路径与发布路径沿用相同的 URL 路径规则，与静态路径或发布路径冲突、或与 `delivery_quotas` 同时配置都会在构造期抛出 `ValueError`；静态资源和普通发布仍可照常使用。
+
+```python
+from http_encoding import EncodingOrigin, ReplicaSpec
+
+spec = ReplicaSpec(
+    path="/repair/artifact",                       # 对外 URL 路径
+    upstream_url="http://127.0.0.1:8080/pool?token=abc",  # 绝对 http:// URL
+    seed_path="/var/tmp/seed.bin",                 # 只读、大小恰为 size 的本地种子
+    target_path="/var/tmp/artifact.bin",           # 配置时不存在，父目录已存在
+    size=28655,                                    # 1 字节 ~ 32 MiB 的非布尔整数
+    block_size=4096,                               # 4~256 KiB 且为 2 的幂
+    sha256=(hexdigest_of_block_0, ...),            # 每块原始字节的 64 位小写十六进制
+)
+origin = EncodingOrigin(("127.0.0.1", 0),
+                        {"/static": ("text/plain", b"keep\n")},
+                        replica=spec)
+```
+
+配置即固定一份可信清单：块从偏移 0 连续排列，最后一块可不足整块，`sha256` 的数量必须与块数相等。构造时服务按块读取种子文件，凡摘要与清单相符的块立即写入私有临时目录并可经 HTTP 读取，无需任何回源；种子大小不符、目标路径已存在或父目录缺失等非法配置抛 `ValueError`，本地 I/O 故障抛 `OSError`。若种子全部匹配，第一次 `repair_replica()` 不发任何上游请求即完成本地交付。
+
+### 运维串行修复
+
+```python
+def on_verified(block_number):
+    # 该块已可通过 HTTP 读取，此刻完整文件尚未交付；上游响应可能仍在发送后续块
+    ...
+
+report = origin.repair_replica(on_verified)
+# {"verified": [1, 3, 4],          # 本次新确认的零基块号，升序
+#  "failures": {2: "digest-mismatch", 5: "short-body"},
+#  "complete": False}
+```
+
+每次调用只访问仍缺的块：按偏移升序合并相邻缺块，每个连续请求最多 1 MiB 且在块边界切开，绝不跨过已确认块，同一次调用中每段只请求一次，某段失败仍继续其余段。上游请求固定为单个 `Range: bytes=起点-终点` 加 `Accept-Encoding: identity`，不跟随跳转；只有 `206`、与清单总长一致的准确 `Content-Range`、准确 `Content-Length` 且 identity 非分块的响应才能作为修复来源，响应头不符时整段记 `upstream-response` 且不采用其正文。
+
+段内按绝对位置逐块校验：摘要不符的完整块记 `digest-mismatch`，但同一响应里后续完整块仍继续检查；连接在一段中途正常结束、拿不齐的块记 `short-body`；网络报错或超时影响到的未读齐块记 `upstream-io`。早先已确认的块不会因同一响应后面出错而失效，下一次调用只请求尚未确认的块。本地读写失败直接抛 `OSError`，未完整写入的块不会对 HTTP 宣布可读。回调每块只在首次从上游修好时通知一次。
+
+### HTTP 读取与最终交付
+
+副本路径只提供 identity，沿用原有 `Accept-Encoding` 解析与权重规则：格式错误 `400`，identity 不可接受 `406`（即使还在修复中也先做此判定），所有响应都带 `Vary: Accept-Encoding`，错误响应体为空。
+
+- GET 支持且仅支持一个闭区间 `Range: bytes=起点-终点`（两端为非负十进制整数、起点不大于终点）；重复字段、多区段或不支持的写法返回 `400`；起点超出制品长度返回 `416` 并带 `Content-Range: bytes */总长`；终点越界自动截到末尾。
+- 区段覆盖的每个块都已校验时才返回 `206`，带准确的 `Content-Range`、`Content-Length`、`Accept-Ranges: bytes` 和 `application/octet-stream`，字节从原始偏移开始；只要有一个块未确认就返回 `503` 且不发送任何制品字节。
+- 无 Range 的 GET 与忽略 Range 的 HEAD 只在完整文件交付后返回 `200`（HEAD 无正文），交付前均为 `503`。
+
+只有所有块确认后，完整文件才经临时文件 + 原子替换一次性放到 `target_path`；正常修复期间该路径不存在。最终交付若遇到本地 `OSError`（例如目标位置被其他进程占用），已校验区段仍可供 HTTP 读取，故障解除后再次调用即可完成交付且无需重新回源。交付成功后再调用返回 `{"verified": [], "failures": {}, "complete": True}` 且不产生上游请求。`server_close()` 只清理本实例的临时块数据，保留只读种子与已交付文件；整个流程按块读写，不在内存保留整份制品。
+
+调用方处理建议：
+
+- `failures` 出现 `digest-mismatch` / `short-body` / `upstream-io`：无需干预已确认的块，稍后再次调用 `repair_replica()` 即可，服务只会回源仍缺的块；`upstream-response` 说明上游响应本身不合规，应先排查上游再重试。
+- 最终交付抛出 `OSError`：这是本地文件系统问题而非回源问题。清理或腾出 `target_path` 后重新调用即可，已确认的块不会丢失，也不会再次访问上游。
+
 ## 本地运行
 
 Python 3.9+，仅标准库；演示资源为自制文本与分块生成的随机字节。
@@ -93,6 +148,7 @@ python3 -m unittest discover -s tests -v
 python3 demo.py
 python3 demo.py --publication
 python3 demo.py --delivery-window
+python3 demo.py --repair-replica
 ```
 
 `demo.py --publication` 在真实回环 HTTP 上演示完整交接：32 MiB 制品 A 的 gzip GET 收到响应头后暂停消费（由套接字背压维持，不靠睡眠猜测），期间一次在 EOF 确认读取处抛 `OSError` 的 B 发布失败且候选被回收，随后 B 正常发布并在另一连接以 identity 完整下载，原连接恢复后读完旧版 A 的 gzip 正文；脚本打印失败后的实际响应、两次下载结果与进程峰值 RSS 增量（上限 12 MiB），并以独立重生成的源数据核对摘要与长度。

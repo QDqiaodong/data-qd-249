@@ -9,6 +9,12 @@ RSS stays bounded.
 reservations and plain GETs share one explicit per-round byte budget over a
 real loopback HTTP connection, with batch rejection, cancellation and a
 genuine mid-transfer write failure.
+``python3 demo.py --repair-replica`` -- the repairing replica: a corrupt local
+seed is fixed block by block from a loopback upstream, verified ranges become
+readable over HTTP while the same upstream response is still paused, bad and
+short blocks are classified, a failed final delivery is retried without more
+upstream traffic, and the complete artifact is checked from both the local
+target path and a full HTTP GET.
 """
 
 import gzip
@@ -17,17 +23,19 @@ import http.client
 import os
 import random
 import resource
+import shutil
 import sys
 import tempfile
 import threading
 import time
 import zlib
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 from http_encoding import (
-    EncodingOrigin, PLAIN_KEY, QuotaInfeasibleError, ReservationRequest,
-    REASON_CANCELLED, REASON_COMPLETED, REASON_EXPIRED,
+    EncodingOrigin, PLAIN_KEY, QuotaInfeasibleError, ReplicaSpec,
+    ReservationRequest, REASON_CANCELLED, REASON_COMPLETED, REASON_EXPIRED,
     REASON_TRANSPORT_FAILED, TICKET_HEADER)
 
 WATCHDOG_SECONDS = 10.0
@@ -720,12 +728,260 @@ def delivery_window_demo():
         os.rmdir(workdir)
 
 
+# --------------------------------------------------------------------------
+# Repairing replica demo
+# --------------------------------------------------------------------------
+
+REPLICA_PATH = "/repair/artifact"
+REPLICA_BLOCK = 4 * 1024
+
+
+class _ReplicaUpstreamHandler(BaseHTTPRequestHandler):
+    """Loopback upstream that logs every Range request and scripts faults."""
+
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *args):
+        pass
+
+    def log_exception(self, exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, (BrokenPipeError, ConnectionResetError)):
+            return
+        super().log_exception(exc_type, exc_value, exc_tb)
+
+    def do_GET(self):
+        state = self.server.scripted
+        spec = self.headers["Range"].partition("=")[2]
+        start_text, end_text = spec.split("-")
+        start, end = int(start_text), int(end_text) + 1
+        with state["lock"]:
+            state["log"].append(self.headers["Range"])
+            mode = state["modes"].pop(0)
+            data = state["data"]
+        if mode == "pause-1":
+            self.send_response(206)
+            self.send_header(
+                "Content-Range",
+                "bytes %d-%d/%d" % (start, end - 1, len(data)))
+            self.send_header("Content-Length", str(end - start))
+            self.end_headers()
+            self.wfile.write(data[start:start + REPLICA_BLOCK])  # block 1
+            self.wfile.flush()
+            state["paused"].set()
+            wait_event(state["resume"], "demo upstream resume")
+            corrupt = bytearray(data[start + REPLICA_BLOCK:
+                                     start + 2 * REPLICA_BLOCK])
+            corrupt[0] ^= 0xFF  # block 2: bad digest
+            self.wfile.write(bytes(corrupt))
+            self.wfile.write(data[start + 2 * REPLICA_BLOCK:
+                                   start + 4 * REPLICA_BLOCK])  # 3,4 good
+            self.wfile.write(
+                data[start + 4 * REPLICA_BLOCK:
+                     start + 4 * REPLICA_BLOCK + 32])  # block 5 short
+        elif mode == "bad-range":
+            self.send_response(206)
+            self.send_header(
+                "Content-Range",
+                "bytes %d-%d/%d" % (start, end, len(data) + 1))
+            self.send_header("Content-Length", str(end - start))
+            self.end_headers()
+            self.wfile.write(data[start:end])
+        else:
+            self.send_response(206)
+            self.send_header(
+                "Content-Range",
+                "bytes %d-%d/%d" % (start, end - 1, len(data)))
+            self.send_header("Content-Length", str(end - start))
+            self.end_headers()
+            self.wfile.write(data[start:end])
+
+
+def _replica_get(server, range_header=None, accept=None, method="GET"):
+    conn = HTTPConnection(*server.server_address, timeout=WATCHDOG_SECONDS)
+    try:
+        conn.putrequest(method, REPLICA_PATH, skip_accept_encoding=True)
+        if accept is not None:
+            conn.putheader("Accept-Encoding", accept)
+        if range_header is not None:
+            conn.putheader("Range", range_header)
+        conn.endheaders()
+        response = conn.getresponse()
+        return response.status, response.headers, response.read()
+    finally:
+        conn.close()
+
+
+def repair_replica_demo():
+    workdir = tempfile.mkdtemp(prefix="origin-replica-")
+    print(f"工作目录: {workdir}")
+    # Seven 4 KiB blocks; the last block is short by 17 bytes.
+    data = os.urandom(7 * REPLICA_BLOCK - 17)
+    seed_path = os.path.join(workdir, "seed.bin")
+    target_path = os.path.join(workdir, "artifact.bin")
+    seed = bytearray(os.urandom(len(data)))
+    seed[:REPLICA_BLOCK] = data[:REPLICA_BLOCK]          # block 0 is correct
+    seed[6 * REPLICA_BLOCK:] = data[6 * REPLICA_BLOCK:]  # block 6 is correct
+    with open(seed_path, "wb") as handle:
+        handle.write(bytes(seed))
+
+    digests = tuple(
+        hashlib.sha256(data[off:off + REPLICA_BLOCK]).hexdigest()
+        for off in range(0, len(data), REPLICA_BLOCK))
+
+    state = {"data": data, "log": [], "lock": threading.Lock(),
+             "modes": ["pause-1", "bad-range", "good", "good"],
+             "paused": threading.Event(), "resume": threading.Event()}
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _ReplicaUpstreamHandler)
+    upstream.scripted = state
+    up_thread = Thread(target=upstream.serve_forever,
+                       kwargs={"poll_interval": 0.01}, daemon=True)
+    up_thread.start()
+    upstream_url = "http://127.0.0.1:%d/pool?token=demo" % \
+        upstream.server_address[1]
+
+    spec = ReplicaSpec(
+        path=REPLICA_PATH, upstream_url=upstream_url, seed_path=seed_path,
+        target_path=target_path, size=len(data),
+        block_size=REPLICA_BLOCK, sha256=digests)
+    server = EncodingOrigin(
+        ("127.0.0.1", 0),
+        {"/static": ("text/plain", b"static asset\n")}, replica=spec)
+    worker = Thread(target=server.serve_forever,
+                    kwargs={"poll_interval": 0.01}, daemon=True)
+    worker.start()
+    try:
+        boundary = "bytes=0-%d" % (2 * REPLICA_BLOCK - 1)
+        status, _, _ = _replica_get(server, boundary)
+        print(f"[修复前] 跨越块 0/1 的 GET -> {status}（块 1 尚未确认，不发字节）")
+        assert status == 503
+
+        block_one = threading.Event()
+        callbacks = []
+
+        def on_verified(number):
+            callbacks.append(number)
+            if number == 1:
+                block_one.set()
+
+        result = {}
+
+        def first_repair():
+            result["report"] = server.repair_replica(on_verified)
+
+        repair_thread = Thread(target=first_repair, daemon=True)
+        repair_thread.start()
+        wait_event(block_one, "block 1 verification callback")
+        wait_event(state["paused"], "upstream pause after block 1")
+
+        # The boundary GET succeeds while the upstream is still paused.
+        status, headers, body = _replica_get(server, boundary)
+        print(f"[暂停中] 同一边界 GET -> {status}，"
+              f"Content-Range={headers['Content-Range']}，"
+              f"正文 {len(body)} 字节，内容准确: "
+              f"{body == data[:2 * REPLICA_BLOCK]}")
+        assert status == 206 and body == data[:2 * REPLICA_BLOCK]
+        status, _, head_body = _replica_get(server, method="HEAD")
+        print(f"[暂停中] 无 Range 的 HEAD -> {status}（完整文件尚未交付）")
+        assert status == 503 and head_body == b""
+        assert not os.path.exists(target_path)
+
+        state["resume"].set()
+        repair_thread.join(WATCHDOG_SECONDS)
+        first = result["report"]
+        print(f"[首轮 ] 上游请求: {state['log']}")
+        print(f"        新确认块={first['verified']}，失败={first['failures']}，"
+              f"complete={first['complete']}")
+        assert state["log"] == [
+            "bytes=%d-%d" % (REPLICA_BLOCK, 6 * REPLICA_BLOCK - 1)]
+        assert first["verified"] == [1, 3, 4]
+        assert first["failures"] == {
+            2: "digest-mismatch", 5: "short-body"}
+
+        second = server.repair_replica()
+        print(f"[次轮 ] 上游请求: {state['log'][1:]}")
+        print(f"        新确认块={second['verified']}，失败={second['failures']}")
+        assert second["failures"] == {2: "upstream-response"}
+        assert second["verified"] == [5]
+
+        # Block 2's delivery failure must leave its verified bytes readable.
+        def occupy_target(number):
+            os.mkdir(target_path)
+
+        try:
+            server.repair_replica(occupy_target)
+        except OSError as exc:
+            print(f"[交付 ] 目标位置被目录占用 -> {type(exc).__name__}: {exc}")
+        else:
+            raise AssertionError("expected delivery OSError")
+        status, _, body = _replica_get(
+            server, "bytes=%d-%d" % (2 * REPLICA_BLOCK, 3 * REPLICA_BLOCK - 1))
+        assert status == 206 and body == data[
+            2 * REPLICA_BLOCK:3 * REPLICA_BLOCK]
+        print(f"[交付 ] 尽管交付失败，块 2 的区段 GET 仍 -> {status} 且字节准确")
+
+        requests_before = len(state["log"])
+        os.rmdir(target_path)
+        third = server.repair_replica()
+        print(f"[重试 ] 故障解除后 complete={third['complete']}，"
+              f"新增上游请求数={len(state['log']) - requests_before}")
+        assert third["complete"] and len(state["log"]) == requests_before
+
+        with open(target_path, "rb") as handle:
+            local = handle.read()
+        status, headers, full = _replica_get(server)
+        print(f"[核对 ] 目标路径 {len(local)} 字节、无 Range GET {status} "
+              f"{len(full)} 字节，二者均与清单制品一致: "
+              f"{local == full == data}")
+        assert local == full == data
+        status, headers, head_body = _replica_get(server, method="HEAD")
+        print(f"[核对 ] HEAD -> {status}，Content-Length={headers['Content-Length']}，"
+              f"空正文: {head_body == b''}")
+        assert status == 200 and head_body == b"" \
+            and int(headers["Content-Length"]) == len(data)
+
+        status, _, body = _replica_get(
+            server, accept="gzip, identity;q=0")
+        print(f"[协商 ] 拒绝 identity -> {status}（{len(body)} 字节正文）")
+        assert status == 406 and body == b""
+        status, _, _ = _replica_get(
+            server, range_header="bytes=%d-%d"
+            % (len(data), len(data) + 5))
+        print(f"[越界 ] 起点超出长度 -> {status}")
+        assert status == 416
+
+        conn = HTTPConnection(*server.server_address,
+                              timeout=WATCHDOG_SECONDS)
+        try:
+            conn.request("GET", "/static",
+                         headers={"Accept-Encoding": "gzip, identity;q=0"})
+            response = conn.getresponse()
+            ok = response.status == 200 \
+                and response.getheader("Content-Encoding") == "gzip" \
+                and gzip.decompress(response.read()) == b"static asset\n"
+        finally:
+            conn.close()
+        print(f"[旧路径] 静态资源 gzip 协商保持不变: {ok}")
+        assert ok
+        print("\n全部断言通过：边修复边读、坏块分类、交付失败可续、最终本地交付。")
+    finally:
+        server.shutdown()
+        worker.join(WATCHDOG_SECONDS)
+        server.server_close()
+        upstream.shutdown()
+        up_thread.join(WATCHDOG_SECONDS)
+        upstream.server_close()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main():
     if "--publication" in sys.argv[1:]:
         publication_demo()
         return
     if "--delivery-window" in sys.argv[1:]:
         delivery_window_demo()
+        return
+    if "--repair-replica" in sys.argv[1:]:
+        repair_replica_demo()
         return
 
     asset = b"example asset\n" * 40

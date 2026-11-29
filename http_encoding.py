@@ -11,11 +11,21 @@ An optional outbound delivery window can be enabled with
 tickets) and plain ticket-less GETs share one explicit per-round body-byte
 budget that is advanced round by round by the operator; see
 :class:`DeliveryWindow` for the control-plane API.
+
+An optional repairing replica can be enabled with ``replica``.  The replica
+serves one identity-only artifact whose trusted manifest (size, block size
+and per-block SHA-256 digests) is fixed at configuration time: blocks that
+already match a local seed file are readable immediately, missing or corrupt
+blocks are fetched from an upstream ``http://`` URL one bounded Range request
+at a time via :meth:`EncodingOrigin.repair_replica`, and the whole artifact is
+placed at a conventional local path only once every block is verified.
 """
 
 from __future__ import annotations
 
 import gzip
+import hashlib
+import http.client
 import os
 import re
 import secrets
@@ -25,6 +35,7 @@ import threading
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 _WEIGHT = re.compile(r"(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)", re.ASCII)
 _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", re.ASCII)
@@ -38,6 +49,23 @@ _SEND_CHUNK = 64 * 1024
 #: Maximum bytes staged in one block for a windowed publication body read.
 _WINDOW_READ_CHUNK = 256 * 1024
 _TEMP_PREFIX = "encorigin-"
+
+#: Replica geometry limits.
+MAX_REPLICA_SIZE = 32 * 1024 * 1024
+MIN_REPLICA_BLOCK_SIZE = 4 * 1024
+MAX_REPLICA_BLOCK_SIZE = 256 * 1024
+#: One upstream Range request covers at most this many contiguous bytes.
+REPLICA_SEGMENT_LIMIT = 1024 * 1024
+#: Socket timeout for an upstream repair connection.
+REPLICA_UPSTREAM_TIMEOUT = 30.0
+
+#: Replica repair failure reasons reported per block.
+REPLICA_FAIL_UPSTREAM_RESPONSE = "upstream-response"
+REPLICA_FAIL_DIGEST = "digest-mismatch"
+REPLICA_FAIL_SHORT_BODY = "short-body"
+REPLICA_FAIL_UPSTREAM_IO = "upstream-io"
+
+_RANGE_SPEC = re.compile(r"bytes=(\d+)-(\d+)$", re.ASCII)
 
 #: Header carrying a one-time reservation ticket on a GET/HEAD request.
 TICKET_HEADER = "X-Delivery-Ticket"
@@ -888,17 +916,457 @@ class DeliveryWindow:
         return ordered
 
 
+class _ShortBody(Exception):
+    """An upstream response ended before the advertised body was read."""
+
+
+@dataclass(frozen=True)
+class ReplicaSpec:
+    """The fixed, trusted configuration of one repairing replica.
+
+    ``path`` is the URL path the artifact is served on.  ``upstream_url`` is
+    the absolute ``http://`` URL (host required; port and query allowed; no
+    userinfo or fragment) Range requests are sent to.  ``seed_path`` names a
+    read-only local file whose size exactly matches ``size``; blocks that
+    match the manifest are served without any upstream traffic.  ``target_path``
+    is a not-yet-existing path in an existing directory where the complete
+    artifact is delivered once.  ``sha256`` lists the lowercase hex SHA-256
+    digest of every block's raw bytes, in block order.
+    """
+
+    path: str
+    upstream_url: str
+    seed_path: str
+    target_path: str
+    size: int
+    block_size: int
+    sha256: Tuple[str, ...]
+
+
+class _ReplicaStore:
+    """Block store, repair loop and final delivery for one replica."""
+
+    def __init__(self, spec: ReplicaSpec):
+        self.spec = self._validate(spec)
+        self.size = spec.size
+        self.block_size = spec.block_size
+        self.block_count = (self.size + self.block_size - 1) // self.block_size
+        self._digests = spec.sha256
+        # The state lock guards the verified set, the delivered flag and every
+        # block-file mutation.  It is never held during network I/O or while
+        # running an operator callback.
+        self._cond = threading.Condition()
+        self._verified: set = set()
+        self._delivered = False
+        self._repair_lock = threading.Lock()
+        self._work_dir = tempfile.mkdtemp(prefix=_TEMP_PREFIX, suffix="-replica")
+        try:
+            self._scan_seed()
+        except BaseException:
+            shutil.rmtree(self._work_dir, ignore_errors=True)
+            raise
+
+    # -- configuration ----------------------------------------------------
+
+    def _validate(self, spec):
+        if not isinstance(spec, ReplicaSpec):
+            raise ValueError("replica must be a ReplicaSpec instance")
+        if not isinstance(spec.path, str) or not spec.path.startswith("/"):
+            raise ValueError(
+                "replica path must be an absolute URL path starting with '/'")
+        if "?" in spec.path or "#" in spec.path:
+            raise ValueError("replica path must not contain a query or fragment")
+        if any(ord(ch) < 0x21 or ord(ch) == 0x7f for ch in spec.path):
+            raise ValueError("replica path contains invalid characters")
+
+        if type(spec.size) is not int or type(spec.size) is bool \
+                or not 1 <= spec.size <= MAX_REPLICA_SIZE:
+            raise ValueError(
+                "replica size must be a non-boolean integer of 1..%d bytes"
+                % MAX_REPLICA_SIZE)
+        if type(spec.block_size) is not int or type(spec.block_size) is bool \
+                or not MIN_REPLICA_BLOCK_SIZE <= spec.block_size \
+                <= MAX_REPLICA_BLOCK_SIZE \
+                or spec.block_size & (spec.block_size - 1):
+            raise ValueError(
+                "replica block_size must be a power-of-two non-boolean integer "
+                "of %d..%d bytes"
+                % (MIN_REPLICA_BLOCK_SIZE, MAX_REPLICA_BLOCK_SIZE))
+
+        if not isinstance(spec.sha256, (list, tuple)):
+            raise ValueError("replica sha256 must be a list or tuple of strings")
+        count = (spec.size + spec.block_size - 1) // spec.block_size
+        if len(spec.sha256) != count:
+            raise ValueError(
+                "replica sha256 must contain exactly %d block digests" % count)
+        normalized = []
+        for digest in spec.sha256:
+            if not isinstance(digest, str) \
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(
+                    "each replica digest must be 64 lowercase hex characters")
+            normalized.append(digest)
+
+        self._validate_upstream(spec.upstream_url)
+
+        if not isinstance(spec.seed_path, str) or not spec.seed_path:
+            raise ValueError("replica seed_path must be a non-empty path string")
+        if not isinstance(spec.target_path, str) or not spec.target_path:
+            raise ValueError("replica target_path must be a non-empty path string")
+        parent = os.path.dirname(os.path.abspath(spec.target_path))
+        if not os.path.isdir(parent):
+            raise ValueError(
+                "replica target_path parent directory must already exist")
+        if os.path.exists(spec.target_path) \
+                or os.path.islink(spec.target_path):
+            raise ValueError(
+                "replica target_path must not exist at configuration time")
+
+        return ReplicaSpec(
+            spec.path, spec.upstream_url,
+            os.path.abspath(spec.seed_path),
+            os.path.abspath(spec.target_path),
+            spec.size, spec.block_size, tuple(normalized))
+
+    @staticmethod
+    def _validate_upstream(url):
+        if not isinstance(url, str) or not url:
+            raise ValueError("replica upstream_url must be a non-empty string")
+        parts = urlsplit(url)
+        if parts.scheme != "http":
+            raise ValueError("replica upstream_url must be an http:// URL")
+        if not parts.hostname:
+            raise ValueError("replica upstream_url must include a host")
+        if parts.username is not None or parts.password is not None:
+            raise ValueError(
+                "replica upstream_url must not contain user information")
+        if parts.fragment:
+            raise ValueError("replica upstream_url must not contain a fragment")
+        try:
+            # A bogus port (e.g. "http://h:bad/") raises ValueError here.
+            parts.port
+        except ValueError as exc:
+            raise ValueError("replica upstream_url has an invalid port: %s" % exc)
+
+    # -- local layout -----------------------------------------------------
+
+    def _block_path(self, number):
+        return os.path.join(self._work_dir, "block-%08d" % number)
+
+    def _block_span(self, number):
+        start = number * self.block_size
+        return start, min(self.size, start + self.block_size)
+
+    def _scan_seed(self):
+        """Verify seed blocks up front; matching blocks become readable now."""
+        if not os.path.isfile(self.spec.seed_path):
+            raise ValueError("replica seed_path must be an existing file")
+        with open(self.spec.seed_path, "rb") as seed:
+            if seed.seek(0, os.SEEK_END) != self.size:
+                raise ValueError(
+                    "replica seed file size does not match the manifest")
+            seed.seek(0)
+            for number in range(self.block_count):
+                start, end = self._block_span(number)
+                data = self._read_exact(seed, end - start)
+                if hashlib.sha256(data).hexdigest() == self._digests[number]:
+                    self._store_block(number, data)
+
+    @staticmethod
+    def _read_exact(handle, amount):
+        chunks = []
+        remaining = amount
+        while remaining:
+            chunk = handle.read(remaining)
+            if not chunk:
+                raise OSError("short read from local replica file")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def _store_block(self, number, data):
+        """Atomically place one verified block; only called with the lock."""
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".block-%08d-" % number, dir=self._work_dir)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self._block_path(number))
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+            raise
+        self._verified.add(number)
+
+    # -- introspection used by the HTTP handler ---------------------------
+
+    def is_verified_span(self, start, end):
+        first = start // self.block_size
+        last = (end - 1) // self.block_size
+        with self._cond:
+            return all(number in self._verified
+                       for number in range(first, last + 1))
+
+    @property
+    def delivered(self):
+        with self._cond:
+            return self._delivered
+
+    def stream_range(self, sink, start, end):
+        """Stream verified bytes of the closed interval ``start..end-1``."""
+        number = start // self.block_size
+        offset = start
+        while offset < end:
+            block_start, block_end = self._block_span(number)
+            read_end = min(end, block_end)
+            with open(self._block_path(number), "rb") as handle:
+                handle.seek(offset - block_start)
+                shutil.copyfileobj(
+                    _LimitedReader(handle, read_end - offset),
+                    sink, _SEND_CHUNK)
+            offset = read_end
+            number += 1
+
+    # -- repair -----------------------------------------------------------
+
+    def repair(self, on_verified=None):
+        if on_verified is not None and not callable(on_verified):
+            raise ValueError("on_verified must be callable or None")
+        # Operator calls are serial; HTTP traffic keeps running in parallel.
+        with self._repair_lock:
+            with self._cond:
+                if self._delivered:
+                    return {"verified": [], "failures": {}, "complete": True}
+                missing = [n for n in range(self.block_count)
+                           if n not in self._verified]
+            if not missing:
+                self._deliver()
+                return {"verified": [], "failures": {}, "complete": True}
+
+            newly_verified = []
+            failures = {}
+            for segment_start, segment_end, blocks in self._segments(missing):
+                self._fetch_segment(segment_start, segment_end, blocks,
+                                    newly_verified, failures, on_verified)
+
+            complete = False
+            with self._cond:
+                if len(self._verified) == self.block_count:
+                    # Callbacks for every newly verified block have already
+                    # fired while their blocks were readable, so no callback
+                    # ever runs after the complete-file delivery.
+                    self._deliver()
+                    complete = True
+            return {"verified": newly_verified, "failures": failures,
+                    "complete": complete}
+
+    def _segments(self, missing):
+        """Group adjacent missing blocks into <=1 MiB block-aligned requests."""
+        segments = []
+        run = [missing[0]]
+        for number in missing[1:]:
+            start, _ = self._block_span(number)
+            run_start, _ = self._block_span(run[0])
+            if number == run[-1] + 1 and start - run_start < REPLICA_SEGMENT_LIMIT:
+                run.append(number)
+            else:
+                segments.append(self._close_segment(run))
+                run = [number]
+        segments.append(self._close_segment(run))
+        return segments
+
+    def _close_segment(self, run):
+        start, _ = self._block_span(run[0])
+        _, end = self._block_span(run[-1])
+        return start, end, list(run)
+
+    def _fetch_segment(self, segment_start, segment_end, blocks,
+                       newly_verified, failures, on_verified):
+        connection = None
+        try:
+            try:
+                connection, response = self._open_upstream(
+                    segment_start, segment_end)
+            except (OSError, http.client.HTTPException):
+                if connection is not None:
+                    connection.close()
+                for number in blocks:
+                    failures[number] = REPLICA_FAIL_UPSTREAM_IO
+                return
+
+            headers_ok = self._response_headers_valid(
+                response, segment_start, segment_end)
+            if not headers_ok:
+                response.close()
+                for number in blocks:
+                    failures[number] = REPLICA_FAIL_UPSTREAM_RESPONSE
+                return
+
+            try:
+                for number in blocks:
+                    block_start, block_end = self._block_span(number)
+                    try:
+                        data = self._read_response_exact(
+                            response, block_end - block_start)
+                    except _ShortBody:
+                        for rest in blocks[blocks.index(number):]:
+                            failures.setdefault(
+                                rest, REPLICA_FAIL_SHORT_BODY)
+                        return
+                    except (OSError, http.client.HTTPException):
+                        # Network failure mid-body: only blocks not yet fully
+                        # read are upstream-io; verified blocks stay readable.
+                        for rest in blocks[blocks.index(number):]:
+                            failures.setdefault(
+                                rest, REPLICA_FAIL_UPSTREAM_IO)
+                        return
+                    if hashlib.sha256(data).hexdigest() \
+                            != self._digests[number]:
+                        failures[number] = REPLICA_FAIL_DIGEST
+                        continue
+                    with self._cond:
+                        already = number in self._verified
+                        if not already:
+                            # A local write failure is an OSError that must
+                            # propagate, not be mislabelled as an upstream fault.
+                            self._store_block(number, data)
+                            newly_verified.append(number)
+                    # Notify without holding the state lock: the block is
+                    # already HTTP-readable while the upstream response is
+                    # still paused on the later blocks of this same response.
+                    if not already and on_verified is not None:
+                        on_verified(number)
+            finally:
+                response.close()
+        except (OSError, http.client.HTTPException):
+            # Connection setup/teardown transport errors only.  Local storage
+            # OSErrors raised above are deliberately not caught here.
+            for number in blocks:
+                if number not in self._verified:
+                    failures.setdefault(number, REPLICA_FAIL_UPSTREAM_IO)
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def _open_upstream(self, segment_start, segment_end):
+        parts = urlsplit(self.spec.upstream_url)
+        port = parts.port
+        connection = http.client.HTTPConnection(
+            parts.hostname, port if port is not None else 80,
+            timeout=REPLICA_UPSTREAM_TIMEOUT)
+        try:
+            path = parts.path or "/"
+            if parts.query:
+                path = path + "?" + parts.query
+            connection.putrequest("GET", path)
+            connection.putheader("Range", "bytes=%d-%d"
+                                 % (segment_start, segment_end - 1))
+            connection.putheader("Accept-Encoding", "identity")
+            connection.endheaders()
+            response = connection.getresponse()
+        except BaseException:
+            connection.close()
+            raise
+        return connection, response
+
+    def _response_headers_valid(self, response, segment_start, segment_end):
+        if response.status != 206:
+            return False
+        if response.getheader("Transfer-Encoding", "").lower() == "chunked":
+            return False
+        encoding = response.getheader("Content-Encoding", "identity").lower()
+        if encoding != "identity":
+            return False
+        content_range = response.getheader("Content-Range")
+        expected_range = "bytes %d-%d/%d" % (
+            segment_start, segment_end - 1, self.size)
+        if content_range != expected_range:
+            return False
+        length_header = response.getheader("Content-Length")
+        if length_header is None or not re.fullmatch(r"\d+", length_header):
+            return False
+        if int(length_header) != segment_end - segment_start:
+            return False
+        return True
+
+    @staticmethod
+    def _read_response_exact(response, amount):
+        try:
+            data = response.read(amount)
+        except http.client.IncompleteRead as exc:
+            raise _ShortBody() from exc
+        if len(data) < amount:
+            raise _ShortBody()
+        return data
+
+    def _deliver(self):
+        """Assemble the complete artifact at target_path exactly once."""
+        with self._cond:
+            if self._delivered:
+                return
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=_TEMP_PREFIX, suffix=".deliver",
+                dir=os.path.dirname(self.spec.target_path))
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    for number in range(self.block_count):
+                        start, end = self._block_span(number)
+                        with open(self._block_path(number), "rb") as block:
+                            shutil.copyfileobj(block, handle, _SEND_CHUNK)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                # An OSError here (e.g. an operator-created directory at the
+                # target) leaves every verified block readable for HTTP.
+                os.replace(tmp_path, self.spec.target_path)
+                self._delivered = True
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
+                raise
+
+    # -- shutdown ---------------------------------------------------------
+
+    def close(self):
+        shutil.rmtree(self._work_dir, ignore_errors=True)
+
+
+class _LimitedReader:
+    """File-like view that yields at most ``limit`` bytes of one handle."""
+
+    def __init__(self, handle, limit):
+        self._handle = handle
+        self._limit = limit
+
+    def read(self, amount=-1):
+        if self._limit <= 0:
+            return b""
+        if amount is None or amount < 0:
+            amount = self._limit
+        block = self._handle.read(min(amount, self._limit))
+        self._limit -= len(block)
+        return block
+
+
 class EncodingOrigin(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, resources, *, gzip_threshold=128,
                  publication_path=None, publication_dir=None,
-                 delivery_quotas=None):
+                 delivery_quotas=None, replica=None):
         if type(gzip_threshold) is not int or gzip_threshold < 0:
             raise ValueError("threshold must be a nonnegative byte count")
         if (publication_path is None) != (publication_dir is None):
             raise ValueError(
                 "publication_path and publication_dir must be supplied together")
+        if replica is not None and delivery_quotas is not None:
+            raise ValueError(
+                "replica mode cannot be combined with delivery_quotas")
         self.resources = dict(resources)
         self.gzip_threshold = gzip_threshold
         self.publication_path = None
@@ -908,8 +1376,12 @@ class EncodingOrigin(ThreadingHTTPServer):
         # Serializes operator control operations (reserve/cancel/advance).
         self._control_lock = threading.RLock()
         self.delivery = None
+        self.replica_path = None
+        self._replica = None
         if publication_path is not None:
             self._configure_publication(publication_path, publication_dir)
+        if replica is not None:
+            self._configure_replica(replica)
         if delivery_quotas is not None:
             self._configure_delivery(delivery_quotas)
         super().__init__(address, EncodingHandler)
@@ -931,6 +1403,33 @@ class EncodingOrigin(ThreadingHTTPServer):
                 "publication_dir must be an existing directory provided by the caller")
         self.publication_path = path
         self.publication_dir = os.path.abspath(directory)
+
+    def _configure_replica(self, spec):
+        if not isinstance(spec, ReplicaSpec):
+            raise ValueError("replica must be a ReplicaSpec instance")
+        if spec.path in self.resources:
+            raise ValueError(
+                "replica path conflicts with a static resource path")
+        if self.publication_path is not None \
+                and spec.path == self.publication_path:
+            raise ValueError(
+                "replica path conflicts with the publication path")
+        # Construction either succeeds with a fully initialized block store or
+        # raises before the server socket is opened.
+        self._replica = _ReplicaStore(spec)
+        self.replica_path = spec.path
+
+    def repair_replica(self, on_verified=None):
+        """Repair missing blocks and return this call's verification report.
+
+        The report is ``{"verified": [...], "failures": {block: reason},
+        "complete": bool}``.  ``on_verified`` is called once per block newly
+        repaired from the upstream, only after that block is already readable
+        over HTTP and before the complete-file delivery is attempted.
+        """
+        if self._replica is None:
+            raise RuntimeError("replica support is not enabled")
+        return self._replica.repair(on_verified)
 
     def _configure_delivery(self, quotas):
         if not isinstance(quotas, (list, tuple)):
@@ -1058,6 +1557,11 @@ class EncodingOrigin(ThreadingHTTPServer):
                 self._publication = None
             if publication is not None:
                 publication.release()
+            # Remove only this instance's temporary block data; the read-only
+            # seed file and an already delivered target file are left in place.
+            if self._replica is not None:
+                self._replica.close()
+                self._replica = None
 
 
 class EncodingHandler(BaseHTTPRequestHandler):
@@ -1275,6 +1779,9 @@ class EncodingHandler(BaseHTTPRequestHandler):
     def _respond(self, *, send_body):
         server = self.server
         path = self.path.partition("?")[0]
+        if server.replica_path is not None and path == server.replica_path:
+            self._respond_replica(send_body)
+            return
         if (server.publication_path is not None
                 and path == server.publication_path):
             self._respond_publication(send_body)
@@ -1332,6 +1839,105 @@ class EncodingHandler(BaseHTTPRequestHandler):
                 publication.stream(coding, self.wfile)
         finally:
             publication.release()
+
+    def _respond_replica(self, send_body):
+        store = self.server._replica
+        # Identity-only path: negotiation (and its 400/406 precedence) applies
+        # even while the artifact is still being repaired.
+        values = self.headers.get_all("Accept-Encoding")
+        try:
+            coding = negotiate(
+                ",".join(values) if values is not None else None,
+                size=store.size,
+                gzip_threshold=self.server.gzip_threshold)
+        except ValueError:
+            self._replica_empty(400, send_body)
+            return
+        if coding != "identity":
+            self._replica_empty(406, send_body)
+            return
+
+        # HEAD ignores Range and answers only once the whole file is delivered.
+        if not send_body:
+            if not store.delivered:
+                self._replica_empty(503, send_body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(store.size))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Vary", "Accept-Encoding")
+            self.end_headers()
+            return
+
+        range_values = self.headers.get_all("Range")
+        if range_values is not None:
+            interval = self._parse_single_range(range_values, store.size)
+            if interval is None:
+                self._replica_empty(400, send_body)
+                return
+            start, end_inclusive = interval
+            if start >= store.size:
+                self.send_response(416)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "0")
+                self.send_header(
+                    "Content-Range", "bytes */%d" % store.size)
+                self.send_header("Vary", "Accept-Encoding")
+                self.end_headers()
+                return
+            end_inclusive = min(end_inclusive, store.size - 1)
+            # Internal helpers take a half-open interval.
+            end = end_inclusive + 1
+            # Every block touched by the interval must be verified first; a
+            # single missing block means no artifact bytes go out at all.
+            if not store.is_verified_span(start, end):
+                self._replica_empty(503, send_body)
+                return
+            length = end - start
+            self.send_response(206)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(length))
+            self.send_header(
+                "Content-Range",
+                "bytes %d-%d/%d" % (start, end_inclusive, store.size))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Vary", "Accept-Encoding")
+            self.end_headers()
+            store.stream_range(self.wfile, start, end)
+            return
+
+        if not store.delivered:
+            self._replica_empty(503, send_body)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(store.size))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Vary", "Accept-Encoding")
+        self.end_headers()
+        store.stream_range(self.wfile, 0, store.size)
+
+    @staticmethod
+    def _parse_single_range(values, size):
+        """Parse one closed ``bytes=start-end`` interval or return None."""
+        if len(values) != 1:
+            return None
+        match = _RANGE_SPEC.fullmatch(values[0].strip())
+        if match is None:
+            return None
+        start, end = int(match.group(1)), int(match.group(2))
+        if start > end:
+            return None
+        return start, end
+
+    def _replica_empty(self, status, send_body):
+        # Error responses on the replica path never carry artifact bytes.
+        self.send_response(status)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", "0")
+        self.send_header("Vary", "Accept-Encoding")
+        self.end_headers()
 
     def _write(self, status, data, *, send_body, vary=False,
                content_type="text/plain", coding=None):
